@@ -87,6 +87,9 @@ interface KeyedQueue {
 		options?: { timeoutMs?: number; signal?: AbortSignal },
 	): Promise<T>;
 	size(): { keys: number; pending: number; active: number };
+	pause(): void;
+	resume(): void;
+	isPaused(): boolean;
 	drain(): Promise<void>;
 	close(): Promise<void>;
 }
@@ -94,7 +97,11 @@ interface KeyedQueue {
 
 - `size()` reports keys with queued or running tasks, tasks waiting to start (`pending`), and
   tasks currently running (`active`).
-- `drain()` resolves once nothing is queued or running.
+- `pause()` stops starting new tasks; running tasks continue, and `run()` still accepts tasks
+  with all checks and limits. `resume()` starts waiting tasks again, in the order that would have
+  applied without the pause and up to the concurrency limit. `isPaused()` reports the state.
+  Calling `pause()` or `resume()` twice has no further effect.
+- `drain()` resolves once nothing is queued or running, including tasks held back by a pause.
 - `close()` see below.
 
 Errors from the queue are `KeyedQueueError` instances with a `code` property. Errors thrown by
@@ -115,7 +122,8 @@ your task are passed through unchanged.
 | `maxPending` | Limits the number of tasks waiting to start, across all keys. Overflow rejects immediately with `QUEUE_FULL`. Running tasks do not count. |
 | Key rules | Must be a non-empty string of at most 256 characters (`.length`). Otherwise `run()` rejects with `INVALID_KEY`. |
 | Memory | A key is removed as soon as its queue is empty and nothing runs for it. The number of keys does not grow with the number of distinct keys used over time. |
-| `close()` | New `run()` calls reject with `CLOSED`. Tasks that have not started are rejected with `CLOSED`. `close()` resolves when all running tasks have settled. Do not await `close()` inside a task. |
+| `pause()` / `resume()` | While paused, no new tasks start but running ones continue and `run()` still accepts tasks (all checks and limits apply). `resume()` restarts waiting tasks in the order that would have applied without the pause, up to the concurrency limit. `isPaused()` reports the state; repeated `pause()`/`resume()` calls are no-ops. A waiting task's timeout clock does not run while paused. |
+| `close()` | New `run()` calls reject with `CLOSED`. Tasks that have not started are rejected with `CLOSED`, including tasks held back by a pause. `close()` resolves when all running tasks have settled. Do not await `close()` inside a task. |
 | Invalid options | `createKeyedQueue` throws a `RangeError`. An invalid `timeoutMs` in `run()` rejects with a `RangeError`. |
 
 Error codes: `INVALID_KEY`, `QUEUE_FULL`, `TIMEOUT`, `ABORTED`, `CLOSED`.

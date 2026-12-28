@@ -478,3 +478,184 @@ describe("stress", () => {
 		expect(queue.size()).toEqual({ keys: 0, pending: 0, active: 0 });
 	});
 });
+
+describe("pause and resume", () => {
+	it("stops starting tasks while running tasks continue, and resume starts waiting ones", async () => {
+		const queue = createKeyedQueue({ concurrency: 1 });
+		const gate = deferred();
+		const started: string[] = [];
+
+		const first = queue.run("pause-1", async () => {
+			started.push("first");
+			await gate.promise;
+		});
+		await flush();
+		expect(started).toEqual(["first"]);
+
+		queue.pause();
+		expect(queue.isPaused()).toBe(true);
+		const second = queue.run("pause-1", async () => {
+			started.push("second");
+		});
+		gate.resolve();
+		await first;
+		await flush();
+		expect(started).toEqual(["first"]);
+		expect(queue.size()).toEqual({ keys: 1, pending: 1, active: 0 });
+
+		queue.resume();
+		expect(queue.isPaused()).toBe(false);
+		await second;
+		expect(started).toEqual(["first", "second"]);
+	});
+
+	it("isPaused() reflects the state and repeated pause()/resume() calls have no effect", async () => {
+		const queue = createKeyedQueue();
+		expect(queue.isPaused()).toBe(false);
+		queue.resume();
+		expect(queue.isPaused()).toBe(false);
+		queue.pause();
+		queue.pause();
+		expect(queue.isPaused()).toBe(true);
+		queue.resume();
+		queue.resume();
+		expect(queue.isPaused()).toBe(false);
+		await expect(queue.run("pause-idempotent", async () => "ok")).resolves.toBe("ok");
+	});
+
+	it("run() still applies checks and limits while paused", async () => {
+		const queue = createKeyedQueue({ concurrency: 1, maxPending: 1 });
+		queue.pause();
+		const held = queue.run("pause-checks", async () => "held");
+		let called = false;
+		await expectQueueError(
+			queue.run("pause-checks", async () => {
+				called = true;
+			}),
+			"QUEUE_FULL",
+		);
+		await expectQueueError(
+			queue.run("", async () => 1),
+			"INVALID_KEY",
+		);
+		const controller = new AbortController();
+		controller.abort();
+		await expectQueueError(
+			queue.run("pause-checks", async () => 1, { signal: controller.signal }),
+			"ABORTED",
+		);
+		expect(called).toBe(false);
+		queue.resume();
+		await expect(held).resolves.toBe("held");
+	});
+
+	it("resume() preserves the order that would have applied without the pause, up to concurrency", async () => {
+		const queue = createKeyedQueue({ concurrency: 2 });
+		queue.pause();
+		const started: string[] = [];
+		const gates = [deferred(), deferred(), deferred(), deferred()];
+		const tasks = ["a", "a", "b", "c"].map((key, index) =>
+			queue.run(key, async () => {
+				started.push(`${key}${index}`);
+				await gates[index]?.promise;
+			}),
+		);
+		await flush();
+		expect(started).toEqual([]);
+		queue.resume();
+		await flush();
+		expect(started).toEqual(["a0", "b2"]);
+
+		// Finishing a0 re-queues key "a" behind "c", exactly as without a pause.
+		gates[0]?.resolve();
+		await flush();
+		expect(started).toEqual(["a0", "b2", "c3"]);
+		gates[1]?.resolve();
+		gates[2]?.resolve();
+		gates[3]?.resolve();
+		await Promise.all(tasks);
+		expect(started).toEqual(["a0", "b2", "c3", "a1"]);
+	});
+
+	it("drain() waits for tasks held back by a pause", async () => {
+		const queue = createKeyedQueue();
+		queue.pause();
+		let finished = false;
+		const task = queue.run("pause-drain", async () => {
+			finished = true;
+		});
+		let drained = false;
+		void queue.drain().then(() => {
+			drained = true;
+		});
+		await flush();
+		expect(drained).toBe(false);
+		queue.resume();
+		await task;
+		await queue.drain();
+		expect(finished).toBe(true);
+		expect(drained).toBe(true);
+	});
+
+	it("close() while paused rejects held-back tasks with CLOSED and resolves", async () => {
+		const queue = createKeyedQueue({ concurrency: 1 });
+		const gate = deferred();
+		const running = queue.run("pause-close", () => gate.promise);
+		const held = queue.run("pause-close", async () => "never");
+		queue.pause();
+		const closing = queue.close();
+		await expectQueueError(held, "CLOSED");
+		let closed = false;
+		void closing.then(() => {
+			closed = true;
+		});
+		await flush();
+		expect(closed).toBe(false);
+		gate.resolve();
+		await closing;
+		await expect(running).resolves.toBeUndefined();
+		expect(closed).toBe(true);
+	});
+
+	it("aborting a waiting task while paused removes it and does not start it on resume", async () => {
+		const queue = createKeyedQueue({ concurrency: 1 });
+		const gate = deferred();
+		const controller = new AbortController();
+		let called = false;
+		const blocker = queue.run("pause-abort", () => gate.promise);
+		queue.pause();
+		const waiting = queue.run(
+			"pause-abort",
+			async () => {
+				called = true;
+			},
+			{ signal: controller.signal },
+		);
+		controller.abort();
+		await expectQueueError(waiting, "ABORTED");
+		gate.resolve();
+		await blocker;
+		queue.resume();
+		await queue.drain();
+		expect(called).toBe(false);
+	});
+
+	it("does not run the timeout clock while a task waits paused", async () => {
+		vi.useFakeTimers();
+		const queue = createKeyedQueue({ taskTimeoutMs: 50 });
+		queue.pause();
+		let seenSignal: AbortSignal | undefined;
+		const promise = queue.run("pause-timeout", (signal) => {
+			seenSignal = signal;
+			return waitForAbort(signal);
+		});
+		await vi.advanceTimersByTimeAsync(200);
+		expect(seenSignal).toBeUndefined();
+		queue.resume();
+		const assertion = expectQueueError(promise, "TIMEOUT");
+		await flush();
+		await vi.advanceTimersByTimeAsync(50);
+		await assertion;
+		expect(seenSignal?.aborted).toBe(true);
+	});
+});
