@@ -32,11 +32,17 @@ export interface KeyedQueue {
 	 */
 	run<T>(key: string, task: (signal: AbortSignal) => Promise<T>, options?: RunOptions): Promise<T>;
 	size(): KeyedQueueSize;
-	/** Resolves once no task is queued or running. */
+	/** Stops starting new tasks. Running tasks continue. `run()` still accepts tasks, with all checks and limits. Calling `pause()` again has no effect. */
+	pause(): void;
+	/** Starts waiting tasks again, in the order that would have applied without the pause and up to the concurrency limit. Calling `resume()` when not paused has no effect. */
+	resume(): void;
+	/** Whether no new tasks are started right now. */
+	isPaused(): boolean;
+	/** Resolves once no task is queued or running. Tasks held back by `pause()` are waited for. */
 	drain(): Promise<void>;
 	/**
 	 * Rejects new `run()` calls and tasks that have not started yet (code `CLOSED`), then waits
-	 * for running tasks to settle.
+	 * for running tasks to settle. Works while paused: held-back tasks are rejected with `CLOSED`.
 	 */
 	close(): Promise<void>;
 }
@@ -86,6 +92,7 @@ export function createKeyedQueue(options: KeyedQueueOptions = {}): KeyedQueue {
 	let pending = 0;
 	let active = 0;
 	let closed = false;
+	let paused = false;
 	let idleWaiters: Array<() => void> = [];
 
 	function run<T>(
@@ -164,6 +171,9 @@ export function createKeyedQueue(options: KeyedQueueOptions = {}): KeyedQueue {
 
 	/** Starts waiting jobs of ready keys while there are free concurrency slots. */
 	function schedule(): void {
+		if (paused) {
+			return;
+		}
 		while (active < concurrency) {
 			const next = ready.values().next();
 			if (next.done) {
@@ -285,6 +295,21 @@ export function createKeyedQueue(options: KeyedQueueOptions = {}): KeyedQueue {
 		}
 	}
 
+	function pause(): void {
+		paused = true;
+	}
+
+	function resume(): void {
+		if (paused) {
+			paused = false;
+			schedule();
+		}
+	}
+
+	function isPaused(): boolean {
+		return paused;
+	}
+
 	function size(): KeyedQueueSize {
 		return { keys: keys.size, pending, active };
 	}
@@ -335,7 +360,7 @@ export function createKeyedQueue(options: KeyedQueueOptions = {}): KeyedQueue {
 		}
 	}
 
-	return { run, size, drain, close };
+	return { run, size, pause, resume, isPaused, drain, close };
 }
 
 function isValidKey(key: unknown): key is string {
